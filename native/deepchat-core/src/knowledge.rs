@@ -8,15 +8,17 @@ use deepchat_storage::StorageRuntime;
 use deepchat_storage::vector_store::{
     KnowledgeChunkRecord, KnowledgeFileRecord, SqliteKnowledgeDb, VectorMetric,
 };
+use regex::Regex;
 use rusqlite::OptionalExtension;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_CHUNK_SIZE: usize = 800;
 const DEFAULT_CHUNK_OVERLAP: usize = 120;
+const DEFAULT_SEPARATORS: [&str; 4] = ["\n\n", "\n", " ", ""];
 const DEFAULT_EMBED_DIMS: usize = 128;
 const DEFAULT_FRAGMENTS_NUMBER: usize = 8;
 const EMBED_BATCH_SIZE: usize = 16;
@@ -29,6 +31,7 @@ struct ResolvedKbConfig {
     normalized: bool,
     chunk_size: usize,
     chunk_overlap: usize,
+    separators: Vec<String>,
     fragments_number: usize,
 }
 
@@ -41,6 +44,7 @@ impl Default for ResolvedKbConfig {
             normalized: true,
             chunk_size: DEFAULT_CHUNK_SIZE,
             chunk_overlap: DEFAULT_CHUNK_OVERLAP,
+            separators: DEFAULT_SEPARATORS.map(String::from).to_vec(),
             fragments_number: DEFAULT_FRAGMENTS_NUMBER,
         }
     }
@@ -284,6 +288,11 @@ impl KnowledgeService {
             .and_then(Value::as_u64)
             .map(|o| (o as usize).min(chunk_size.saturating_sub(1)))
             .unwrap_or(DEFAULT_CHUNK_OVERLAP.min(chunk_size.saturating_sub(1)));
+        let separators = entry
+            .get("separators")
+            .and_then(|value| serde_json::from_value::<Vec<String>>(value.clone()).ok())
+            .filter(|separators| !separators.is_empty())
+            .unwrap_or_else(|| DEFAULT_SEPARATORS.map(String::from).to_vec());
         let fragments_number = entry
             .get("fragmentsNumber")
             .and_then(Value::as_u64)
@@ -301,6 +310,7 @@ impl KnowledgeService {
             dimensions,
             chunk_size,
             chunk_overlap,
+            separators,
             fragments_number,
         })
     }
@@ -871,17 +881,16 @@ fn prepare_file(
         );
     }
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
-    let chars = doc.text.chars().count();
-    let count = 1 + chars
-        .saturating_sub(cfg.chunk_size)
-        .div_ceil(cfg.chunk_size - cfg.chunk_overlap);
-    // Bound both duplicated text and vectors before allocating overlapping chunks.
-    if count > 32_768
-        || count.saturating_mul(chars.min(cfg.chunk_size) + cfg.dimensions) > 32 * 1024 * 1024
+    let text = doc.text.replace("\r\n", "\n");
+    let chunks = split_text_chunks(&text, cfg.chunk_size, cfg.chunk_overlap, &cfg.separators);
+    // Bound both duplicated text and vectors before copying overlapping chunks.
+    let longest = text.chars().count().min(cfg.chunk_size);
+    if chunks.len() > 32_768
+        || chunks.len().saturating_mul(longest + cfg.dimensions) > 32 * 1024 * 1024
     {
         return Err("Too many chunks. Increase chunk size or reduce overlap and retry".into());
     }
-    let chunks = split_text_chunks(&doc.text, cfg.chunk_size, cfg.chunk_overlap);
+    let chunks: Vec<String> = chunks.into_iter().map(String::from).collect();
     let mut file = KnowledgeFileRecord {
         id: id.to_owned(),
         name: path
@@ -939,36 +948,142 @@ fn format_file_message(f: &KnowledgeFileRecord) -> Value {
     })
 }
 
-pub fn split_text_chunks(text: &str, chunk_size: usize, overlap: usize) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.is_empty() {
-        return Vec::new();
-    }
-    let step = chunk_size.saturating_sub(overlap).max(1);
-    let mut out = Vec::new();
-    let mut start = 0;
-    while start < chars.len() {
-        let end = start.saturating_add(chunk_size).min(chars.len());
-        let slice: String = chars[start..end].iter().collect();
-        let trimmed = slice.trim();
+/// Splits before the first listed separator the text contains, trying the later ones only on pieces
+/// longer than `chunk_size`, and joins neighbouring pieces up to that size. Without a separator the
+/// text is cut between characters, keeping marks with their letter and emoji sequences whole.
+pub fn split_text_chunks<'a>(
+    text: &'a str,
+    chunk_size: usize,
+    overlap: usize,
+    separators: &[String],
+) -> Vec<&'a str> {
+    static CHARACTER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)\p{RI}{2}|.(?:[\p{gcb=Extend}\p{gcb=SpacingMark}]|\x{200D}\p{ExtPict}?)*")
+            .expect("valid character pattern")
+    });
+    let (separator, rest) = separators
+        .iter()
+        .position(|separator| text.contains(separator.as_str()))
+        .map_or(("", &[][..]), |index| {
+            (separators[index].as_str(), &separators[index + 1..])
+        });
+    let starts: Vec<usize> = if separator.is_empty() {
+        CHARACTER.find_iter(text).map(|m| m.start()).collect()
+    } else {
+        let found = text.match_indices(separator).map(|(start, _)| start);
+        std::iter::once(0)
+            .chain(found.filter(|&start| start > 0))
+            .collect()
+    };
+    let ends = starts.iter().skip(1).copied().chain([text.len()]);
+
+    let mut chunks = Vec::new();
+    let mut push = |chunk: &'a str| {
+        let chunk = chunk.trim();
         // Ignore markup-only chunks without stripping meaningful characters from paths and code.
-        if trimmed
+        if chunk
             .chars()
             .any(|ch| !ch.is_whitespace() && !matches!(ch, '#' | '\\' | '\u{feff}'))
         {
-            out.push(trimmed.to_string());
+            chunks.push(chunk);
         }
-        if end >= chars.len() {
-            break;
+    };
+    let mut pending = VecDeque::new();
+    let mut total = 0;
+    for (start, end) in starts.iter().copied().zip(ends) {
+        let piece = &text[start..end];
+        let length = piece.chars().count();
+        if total + length > chunk_size {
+            if let Some(&(first, _)) = pending.front() {
+                push(&text[first..start]);
+            }
+            while total > overlap || total + length > chunk_size {
+                let Some((_, dropped)) = pending.pop_front() else {
+                    break;
+                };
+                total -= dropped;
+            }
         }
-        start += step;
+        if length > chunk_size && !separator.is_empty() {
+            split_text_chunks(piece, chunk_size, overlap, rest)
+                .into_iter()
+                .for_each(&mut push);
+        } else {
+            pending.push_back((start, length));
+            total += length;
+        }
     }
-    out
+    if let Some(&(first, _)) = pending.front() {
+        push(&text[first..]);
+    }
+    chunks
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunks_keep_words_and_characters_whole() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let split = |text, size, overlap| split_text_chunks(text, size, overlap, &separators);
+
+        assert_eq!(
+            split("one two three four five", 10, 5),
+            ["one two", "two three", "four five"]
+        );
+        assert_eq!(
+            split("ذهب الولد إلى المدرسة\n\nعاد مساء", 14, 0),
+            ["ذهب الولد إلى", "المدرسة", "عاد مساء"]
+        );
+        // Text without separators still respects the limit.
+        assert_eq!(
+            split("知识库文件切分", 3, 1),
+            ["知识库", "库文件", "件切分"]
+        );
+        assert_eq!(split("بِسْمِ👨‍👩‍👧🇮🇶🇮🇶", 5, 0), ["بِسْ", "مِ", "👨‍👩‍👧", "🇮🇶🇮🇶"]);
+    }
+
+    #[test]
+    fn files_are_split_at_the_saved_separators() {
+        let dir = tempfile::tempdir().unwrap();
+        let (core, _) = crate::tests::make_test_core(dir.path());
+        let config = json!({"embedding":{"providerId":"p","modelId":"m"},"dimensions":2,
+            "chunkSize":21,"chunkOverlap":0});
+        let mut saved = config.clone();
+        saved["id"] = json!("saved");
+        saved["chunkSize"] = json!(4);
+        saved["separators"] = json!(["|"]);
+        let mut unset = config.clone();
+        unset["id"] = json!("unset");
+        let mut dense = config;
+        dense["id"] = json!("dense");
+        dense["chunkSize"] = json!(1000);
+        dense["chunkOverlap"] = json!(999);
+        core.knowledge
+            .save_configs(&json!({"configs":[saved, unset, dense]}))
+            .unwrap();
+        let path = dir.path().join("test.txt");
+        let chunks = |id: &str, text: &str| {
+            std::fs::write(&path, text).unwrap();
+            let config = core.knowledge.resolve_kb_config(id).unwrap();
+            prepare_file(&path, "file", &config).map(|(_, chunks)| chunks)
+        };
+
+        assert_eq!(
+            chunks("saved", "a b|c d|e f").unwrap(),
+            ["a b", "|c d", "|e f"]
+        );
+        assert_eq!(
+            chunks("unset", "alpha beta\r\n\r\ngamma delta\r\nepsilon").unwrap(),
+            ["alpha beta", "gamma delta\nepsilon"]
+        );
+        assert!(
+            chunks("dense", &"a".repeat(40_000))
+                .unwrap_err()
+                .contains("Too many chunks")
+        );
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn resume_claims_live_rows_and_releases_ownership_before_notifications() {
