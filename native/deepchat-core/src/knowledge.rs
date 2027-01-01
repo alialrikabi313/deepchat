@@ -1025,6 +1025,10 @@ fn push_char_window<'a>(
         && window.chars().next().is_some_and(|ch| !ch.is_whitespace())
         && let Some((prev_start, prev_end, true)) = *prev
         && prev_end >= first
+        // A symbol at/after `prev_end` must continue the token without whitespace in between;
+        // a window whose only symbols are already covered by the overlap leaves the chunk whole.
+        && text[first..prev_end].chars().all(|ch| !ch.is_whitespace())
+        && text[prev_end..end].chars().next().is_some_and(|ch| !ch.is_whitespace())
         && let Ok(mut at) = starts.binary_search(&first)
         && let Ok(floor) = starts.binary_search(&prev_start)
     {
@@ -1396,6 +1400,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    // Review of #2937 (round 5): when the only symbol at the start of the next window is already
+    // covered by the overlap, the complete token stays in its chunk. Dev and the previous head
+    // return `["abc#"]` for the first two inputs; the round-4 head returned `["abc", "c#"]` and
+    // `["abc", "c#\t#"]`. `C:\foo\<tab>#` is the same shape with a path.
+    #[test]
+    fn symbol_covered_by_overlap_does_not_recut_the_previous_chunk() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let split =
+            |text, size, overlap| split_text_chunks(text, size, overlap, &separators).unwrap();
+
+        assert_eq!(split("abc#\t", 4, 1), ["abc#"]);
+        assert_eq!(split("abc#\t#", 4, 1), ["abc#"]);
+        assert_eq!(split("C:\\foo\\\t#", 7, 1), ["C:\\foo\\"]);
+    }
+
+    // Fixed-window splitter of `upstream/dev`: windows of `size` characters advanced by
+    // `size - overlap`, trimmed, dropped when made only of whitespace, `#`, `\` and U+FEFF.
+    // Scope of the comparison: inputs of up to 6 characters over `a b space tab # \`, sizes 1..=5,
+    // overlap 0 and 1, except inputs with a symbol-led word (excluded below). Only inputs where dev returns exactly one chunk that is the complete only word-bearing
+    // token are compared (dev drops trailing symbols it cut off, e.g. `aa#` at size 2, which this PR
+    // keeps on purpose; with several dev chunks the word-aware split cuts at other boundaries).
+    #[test]
+    fn single_chunk_of_the_fixed_window_splitter_is_unchanged() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let alphabet = ['a', 'b', ' ', '\t', '#', '\\'];
+        let mut compared = 0;
+        for length in 1..=6usize {
+            for code in 0..alphabet.len().pow(length as u32) {
+                let text: String = (0..length)
+                    .map(|i| alphabet[code / alphabet.len().pow(i as u32) % alphabet.len()])
+                    .collect();
+                // Excluded class: a token that starts with a symbol and carries a letter (` #a`).
+                // Dev cuts it into `#` and `a` and keeps only `a`; the word-aware split keeps `#a`.
+                let symbol_led = text
+                    .split_whitespace()
+                    .any(|token| token.starts_with(['#', '\\']) && token.contains(['a', 'b']));
+                // Excluded class: a standalone symbol before the word (` #\taa` at size 3: the
+                // piece `#\taa` is cut by characters and splits `aa`, dev returns `aa`). Not caused
+                // by the overlap handling; known limit of the separator-aware split.
+                let leading_symbol = text.trim_start().starts_with(['#', '\\']);
+                if symbol_led || leading_symbol {
+                    continue;
+                }
+                let chars: Vec<(usize, char)> = text.char_indices().collect();
+                for size in 1..=5usize {
+                    for overlap in 0..=1usize.min(size - 1) {
+                        let step = size - overlap;
+                        let mut dev = Vec::new();
+                        let mut start = 0;
+                        while start < chars.len() {
+                            let end = (start + size).min(chars.len());
+                            let from = chars[start].0;
+                            let to = chars.get(end).map_or(text.len(), |&(at, _)| at);
+                            let window = text[from..to].trim();
+                            if window.chars().any(|c| !is_filtered_symbol(c)) {
+                                dev.push(window);
+                            }
+                            if end >= chars.len() {
+                                break;
+                            }
+                            start += step;
+                        }
+                        // Whole-token result: dev kept the one word-bearing token intact and dropped
+                        // only whitespace and standalone symbol tokens (`abc#\t#`).
+                        let words: Vec<&str> = text
+                            .split_whitespace()
+                            .filter(|token| token.contains(['a', 'b']))
+                            .collect();
+                        if dev.len() != 1 || words != dev {
+                            continue;
+                        }
+                        compared += 1;
+                        let ours = split_text_chunks(&text, size, overlap, &separators).unwrap();
+                        if !text.contains('\t') {
+                            assert_eq!(ours, dev, "{text:?} size {size} overlap {overlap}");
+                        } else {
+                            // Excluded from exact equality: inputs with a tab (not a separator, so
+                            // ` a\t#` is one piece that fits and keeps its `#`, where dev's windows
+                            // cut it off). The token must still be retained whole in one chunk.
+                            assert!(
+                                ours.iter().any(|chunk| chunk.contains(dev[0])),
+                                "{text:?} size {size} overlap {overlap}: {ours:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(compared > 1000, "only {compared} cases compared");
     }
 
     #[test]
