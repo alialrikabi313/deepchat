@@ -553,8 +553,9 @@ impl MemoryService {
 
         // 1. FTS5 + escaped LIKE fallback candidates
         let fts_ids: Vec<String> = with_main_db(&self.storage, &self.main_db_handle, |conn| {
-            let mut ids = Vec::new();
-            if let Some(fts_q) = build_memory_fts_match_query(trimmed)
+            let mut ids = search_cjk_memories(conn, agent_id, trimmed, max_k * 3)?;
+            if ids.is_empty()
+                && let Some(fts_q) = build_memory_fts_match_query(trimmed)
                 && let Ok(mut stmt) = conn.prepare(
                     "SELECT memory_id FROM agent_memory_fts
                      WHERE agent_scope = ?1 AND agent_memory_fts MATCH ?2
@@ -5021,6 +5022,75 @@ fn build_memory_fts_match_query(raw: &str) -> Option<String> {
     }
 }
 
+/// FTS5 indexes a whole Chinese or Japanese phrase as one word, because nothing separates the words
+/// in it. Splits such a query into pairs of neighbouring characters, and the rest of it into words.
+fn cjk_search_terms(query: &str) -> Vec<String> {
+    let mut terms: Vec<String> = Vec::new();
+    for word in query.to_lowercase().split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = word.chars().collect();
+        for run in chars.chunk_by(|a, b| is_cjk_char(*a) == is_cjk_char(*b)) {
+            let size = if is_cjk_char(run[0]) { 2 } else { run.len() };
+            for term in run.windows(size.min(run.len())).map(String::from_iter) {
+                if terms.len() == 64 {
+                    return terms;
+                }
+                if !terms.contains(&term) && !is_recall_stop_word(&term) {
+                    terms.push(term);
+                }
+            }
+        }
+    }
+    terms
+}
+
+/// Ranks the memories of an agent for a query with CJK text by the terms they share with it. Rare
+/// terms count more. Returns nothing for other queries.
+fn search_cjk_memories(
+    conn: &Connection,
+    agent_id: &str,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<String>, String> {
+    if !query.chars().any(is_cjk_char) {
+        return Ok(Vec::new());
+    }
+    let terms = cjk_search_terms(query);
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, content FROM agent_memory
+             WHERE agent_id = ?1 AND lifecycle_state = 'active' AND superseded_by IS NULL
+               AND kind NOT IN ('persona', 'working')
+             ORDER BY importance DESC, created_at DESC",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(params![agent_id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut hits: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut counts = vec![0usize; terms.len()];
+    for (id, content) in rows.flatten() {
+        let content = content.to_lowercase();
+        let found: Vec<usize> = (0..terms.len())
+            .filter(|&i| content.contains(&terms[i]))
+            .collect();
+        if !found.is_empty() {
+            found.iter().for_each(|&i| counts[i] += 1);
+            hits.push((id, found));
+        }
+    }
+    let total = hits.len() as f64;
+    let score = |found: &[usize]| -> f64 {
+        found
+            .iter()
+            .map(|&i| (1.0 + total / counts[i] as f64).ln())
+            .sum()
+    };
+    hits.sort_by(|a, b| score(&b.1).total_cmp(&score(&a.1)));
+    Ok(hits.into_iter().take(limit).map(|(id, _)| id).collect())
+}
+
 fn is_cjk_char(ch: char) -> bool {
     matches!(
         ch,
@@ -5212,6 +5282,26 @@ mod tests {
         // All-stopword query falls back gracefully rather than dropping everything
         assert!(build_memory_fts_match_query("what do we use").is_some());
         assert!(build_memory_fts_match_query("??? — !!!").is_none());
+    }
+
+    #[test]
+    fn chinese_memories_are_found_by_part_of_a_sentence() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::schema::ensure_core_schema(&conn).unwrap();
+        conn.execute_batch(
+            "INSERT INTO agent_memory (id, agent_id, content, lifecycle_state, created_at) VALUES
+                ('port', 'a', '测试环境的PostgreSQL端口是5433。', 'active', 1),
+                ('tea', 'a', '用户喜欢喝绿茶，不喜欢咖啡。', 'active', 2),
+                ('env', 'a', '测试环境每天晚上重启。', 'active', 3),
+                ('old', 'a', '测试环境的端口是5432。', 'archived', 4),
+                ('other', 'b', '测试环境的端口是6000。', 'active', 5);",
+        )
+        .unwrap();
+        let search = |query| search_cjk_memories(&conn, "a", query, 8).unwrap();
+        assert_eq!(search("测试环境的端口是多少？"), ["port", "env"]);
+        assert_eq!(search("postgresql 端口"), ["port"]);
+        assert_eq!(search("茶"), ["tea"]);
+        assert!(search("PostgreSQL port").is_empty());
     }
 
     #[test]
