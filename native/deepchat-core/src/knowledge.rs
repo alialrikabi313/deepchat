@@ -969,19 +969,21 @@ pub fn split_text_chunks<'a>(
 }
 
 /// Keeps a window when it has a meaningful character; returns false once the work budget is spent.
+/// The filter drops only windows made solely of whitespace, `#`, `\` and U+FEFF.
 fn push_window<'a>(chunks: &mut Vec<&'a str>, budget: &mut usize, window: &'a str) -> bool {
     let chunk = window.trim();
     // Ignore markup-only chunks without stripping meaningful characters from paths and code.
-    let kept = chunk
-        .chars()
-        .any(|ch| !ch.is_whitespace() && !matches!(ch, '#' | '\\' | '\u{feff}'));
-    // A discarded window was scanned whole; a kept one only lost its boundary whitespace.
-    let cost = if kept {
-        window.len() - chunk.len()
-    } else {
-        window.len()
+    let first_meaningful = chunk
+        .char_indices()
+        .find(|&(_, ch)| !ch.is_whitespace() && !matches!(ch, '#' | '\\' | '\u{feff}'));
+    // Trimming touched the boundary whitespace; the scan covered the prefix up to the first
+    // meaningful character, or the whole chunk when there is none. Long `#` runs are charged here.
+    let scanned = match first_meaningful {
+        Some((at, ch)) => at + ch.len_utf8(),
+        None => chunk.len(),
     };
-    if kept {
+    let cost = window.len() - chunk.len() + scanned;
+    if first_meaningful.is_some() {
         chunks.push(chunk);
     }
     match budget.checked_sub(cost + 1) {
@@ -1048,7 +1050,7 @@ fn split_within_budget<'a>(
                     return None;
                 }
             } else {
-                for chunk in split_within_budget(piece, chunk_size, overlap, rest, budget)? {
+                for chunk in split_within_budget(trimmed, chunk_size, overlap, rest, budget)? {
                     if !push_window(&mut chunks, budget, chunk) {
                         return None;
                     }
@@ -1101,8 +1103,8 @@ mod tests {
 
         assert_eq!(split("x C#", 2), ["x", "C#"]);
         assert_eq!(split("abc rust", 4), ["abc", "rust"]);
-        // A word longer than the size is still cut by character, losing no text.
-        assert_eq!(split("abc rusty", 4), ["abc", "rus", "ty"]);
+        // A word longer than the size is cut by character without its leading space, losing no text.
+        assert_eq!(split("abc rusty", 4), ["abc", "rust", "y"]);
         // Meaningful separators stay attached to the piece they lead.
         let pipe = ["|".to_string()];
         assert_eq!(
@@ -1119,6 +1121,67 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(split_text_chunks(&text, 256_000, 255_999, &separators).is_none());
         assert!(started.elapsed() < std::time::Duration::from_secs(20));
+    }
+
+    // Review of #2937: `.any()` scanned a long `#` run per window while only one character was charged.
+    #[test]
+    fn hash_runs_around_one_letter_are_charged_for_the_scanned_prefix() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let text = format!("{}a{}", "#".repeat(1023), "#".repeat(1023));
+        let mut budget = SPLIT_WORK_BUDGET;
+        let chunks = split_within_budget(&text, 1024, 1023, &separators, &mut budget).unwrap();
+        assert_eq!(chunks.len(), 1024);
+        // Each kept window scans its hash prefix (1,024 windows, about 524,800 checks in total).
+        assert!(SPLIT_WORK_BUDGET - budget >= 500_000);
+    }
+
+    #[test]
+    fn long_hash_runs_with_near_full_overlap_stop_on_the_work_budget() {
+        let text = format!("{}a{}", "#".repeat(255_999), "#".repeat(255_999));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let separators = DEFAULT_SEPARATORS.map(String::from);
+            let stopped = split_text_chunks(&text, 256_000, 255_999, &separators).is_none();
+            let _ = sender.send(stopped);
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("split did not finish within the time bound");
+        assert!(result);
+    }
+
+    // Review of #2937: `x abcde#` at size 3 lost the final `#` to a window of its own.
+    #[test]
+    fn oversized_piece_is_split_without_its_leading_space() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let chunks = split_text_chunks("x abcde#", 3, 0, &separators).unwrap();
+        assert_eq!(chunks, ["x", "abc", "de#"]);
+    }
+
+    // Only windows made solely of whitespace, `#`, `\` and U+FEFF are filtered, so letters must
+    // survive in order and the chunks may differ from the source only by missing `#`.
+    #[test]
+    fn short_strings_lose_no_letters_at_any_size() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let alphabet = ['a', 'b', ' ', '#'];
+        for length in 1..=6usize {
+            for code in 0..alphabet.len().pow(length as u32) {
+                let text: String = (0..length)
+                    .map(|i| alphabet[code / alphabet.len().pow(i as u32) % alphabet.len()])
+                    .collect();
+                for size in 1..=5 {
+                    let chunks = split_text_chunks(&text, size, 0, &separators).unwrap();
+                    let kept: String = chunks.concat().split_whitespace().collect();
+                    let source: String = text.split_whitespace().collect();
+                    let letters = |s: &str| s.chars().filter(|&c| c != '#').collect::<String>();
+                    assert_eq!(letters(&kept), letters(&source), "{text:?} size {size}");
+                    // Whole text in one window: nothing but a hash-only text may vanish.
+                    if size >= length && text.contains(['a', 'b']) {
+                        assert_eq!(kept, source, "{text:?} size {size}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
