@@ -995,6 +995,70 @@ fn push_window<'a>(chunks: &mut Vec<&'a str>, budget: &mut usize, window: &'a st
     }
 }
 
+/// True for characters the markup filter of `push_window` ignores.
+fn is_filtered_symbol(ch: char) -> bool {
+    ch.is_whitespace() || matches!(ch, '#' | '\\' | '\u{feff}')
+}
+
+/// Flushes one window of a character-level split. A final window made only of filterable symbols
+/// (the `#` of `C#`, the `\` of `C:\foo\`) belongs to the word before it, so characters of the
+/// previous window move into it while the size allows and the previous window keeps a meaningful
+/// character. Windows that stay symbol-only are filtered as before. Rebalancing needs zero overlap,
+/// where windows are contiguous. `prev` is the previous window's range and whether it was kept.
+#[allow(clippy::too_many_arguments)]
+fn push_char_window<'a>(
+    chunks: &mut Vec<&'a str>,
+    budget: &mut usize,
+    text: &'a str,
+    starts: &[usize],
+    prev: &mut Option<(usize, usize, bool)>,
+    first: usize,
+    end: usize,
+    chunk_size: usize,
+    overlap: usize,
+) -> bool {
+    let mut first = first;
+    if overlap == 0
+        && text[first..end].chars().all(is_filtered_symbol)
+        && let Some((prev_start, prev_end, true)) = *prev
+        && prev_end == first
+        && let Ok(mut at) = starts.binary_search(&first)
+    {
+        let floor = starts.binary_search(&prev_start).unwrap_or(0);
+        let mut length = text[first..end].chars().count();
+        let mut moved = first;
+        let mut found = false;
+        // Stop at the previous window's first piece so that it is never emptied.
+        while at > floor + 1 {
+            let piece = &text[starts[at - 1]..starts[at]];
+            let piece_length = piece.chars().count();
+            if length + piece_length > chunk_size {
+                break;
+            }
+            length += piece_length;
+            at -= 1;
+            moved = starts[at];
+            if !piece.chars().all(is_filtered_symbol) {
+                found = true;
+                break;
+            }
+        }
+        let rest = text[prev_start..moved].trim();
+        if found && !rest.is_empty() && !rest.chars().all(is_filtered_symbol) {
+            chunks.pop();
+            chunks.push(rest);
+            first = moved;
+        }
+    }
+    let before = chunks.len();
+    *prev = Some((first, end, false));
+    let ok = push_window(chunks, budget, &text[first..end]);
+    if let Some(entry) = prev {
+        entry.2 = chunks.len() > before;
+    }
+    ok
+}
+
 fn split_within_budget<'a>(
     text: &'a str,
     chunk_size: usize,
@@ -1025,12 +1089,27 @@ fn split_within_budget<'a>(
     let mut chunks = Vec::new();
     let mut pending = VecDeque::new();
     let mut total = 0;
+    let mut prev = None;
+    let by_character = separator.is_empty();
+    let flush = |chunks: &mut Vec<&'a str>,
+                 budget: &mut usize,
+                 prev: &mut Option<(usize, usize, bool)>,
+                 first: usize,
+                 end: usize| {
+        if by_character {
+            push_char_window(
+                chunks, budget, text, &starts, prev, first, end, chunk_size, overlap,
+            )
+        } else {
+            push_window(chunks, budget, &text[first..end])
+        }
+    };
     for (start, end) in starts.iter().copied().zip(ends) {
         let piece = &text[start..end];
         let length = piece.chars().count();
         if total + length > chunk_size {
             if let Some(&(first, _)) = pending.front()
-                && !push_window(&mut chunks, budget, &text[first..start])
+                && !flush(&mut chunks, budget, &mut prev, first, start)
             {
                 return None;
             }
@@ -1062,7 +1141,7 @@ fn split_within_budget<'a>(
         }
     }
     if let Some(&(first, _)) = pending.front()
-        && !push_window(&mut chunks, budget, &text[first..])
+        && !flush(&mut chunks, budget, &mut prev, first, text.len())
     {
         return None;
     }
@@ -1158,26 +1237,57 @@ mod tests {
         assert_eq!(chunks, ["x", "abc", "de#"]);
     }
 
-    // Only windows made solely of whitespace, `#`, `\` and U+FEFF are filtered, so letters must
-    // survive in order and the chunks may differ from the source only by missing `#`.
+    // Review of #2937 (round 3): a symbol that belongs to a word must stay attached to it when the
+    // word is cut; `x .NET/C#` lost `#` and `x C:\foo\` lost the trailing backslash.
     #[test]
-    fn short_strings_lose_no_letters_at_any_size() {
+    fn trailing_symbol_of_a_cut_word_moves_into_the_last_window() {
         let separators = DEFAULT_SEPARATORS.map(String::from);
-        let alphabet = ['a', 'b', ' ', '#'];
+        let split = |text, size| split_text_chunks(text, size, 0, &separators).unwrap();
+
+        assert_eq!(split("x .NET/C#", 6), ["x", ".NET/", "C#"]);
+        assert_eq!(split("x C:\\foo\\", 6), ["x", "C:\\fo", "o\\"]);
+        // Standalone markup is still dropped.
+        assert_eq!(split("abc ###", 4), ["abc"]);
+    }
+
+    // Letters and symbols must survive in order in the actual chunks (zero overlap); the guards
+    // inside the loop exclude only sources where a symbol-only window cannot be avoided.
+    #[test]
+    fn short_strings_keep_every_non_whitespace_character() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let alphabet = ['a', 'b', ' ', '#', '\\'];
         for length in 1..=6usize {
             for code in 0..alphabet.len().pow(length as u32) {
                 let text: String = (0..length)
                     .map(|i| alphabet[code / alphabet.len().pow(i as u32) % alphabet.len()])
                     .collect();
+                if !text.contains(['a', 'b']) {
+                    continue;
+                }
+                // Symbols that trail a word (`C#`, `foo\\`): every token is letters then symbols.
+                // Exact preservation is asserted only for these; a symbol with letters on both sides
+                // (`aa#a#` at size 2 cuts as `aa`, `#a`, `#`) needs earlier windows re-cut, which the
+                // last-two-windows rebalance does not do, so those sources get the letters-only check.
+                let trailing_only = text.split_whitespace().all(|token| {
+                    let word = token.trim_end_matches(['#', '\\']);
+                    !word.is_empty() && !word.contains(['#', '\\'])
+                });
                 for size in 1..=5 {
                     let chunks = split_text_chunks(&text, size, 0, &separators).unwrap();
                     let kept: String = chunks.concat().split_whitespace().collect();
                     let source: String = text.split_whitespace().collect();
-                    let letters = |s: &str| s.chars().filter(|&c| c != '#').collect::<String>();
+                    let letters =
+                        |s: &str| s.chars().filter(|c| c.is_alphabetic()).collect::<String>();
                     assert_eq!(letters(&kept), letters(&source), "{text:?} size {size}");
-                    // Whole text in one window: nothing but a hash-only text may vanish.
-                    if size >= length && text.contains(['a', 'b']) {
-                        assert_eq!(kept, source, "{text:?} size {size}");
+                    // A symbol run of `size` or more cannot share a window with a letter (`a##` at
+                    // size 2 has no split without a symbol-only window), so that window is filtered.
+                    let run = text
+                        .split(|c: char| c != '#' && c != '\\')
+                        .map(str::len)
+                        .max()
+                        .unwrap_or(0);
+                    if trailing_only && run < size {
+                        assert_eq!(kept, source, "{text:?} size {size}: {chunks:?}");
                     }
                 }
             }
