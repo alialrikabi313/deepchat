@@ -110,6 +110,8 @@ pub fn extract_document(path: &Path) -> Result<ExtractedDocument, String> {
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
+    // Input the extractor left unread counts as truncation, so callers do not take it as whole.
+    let mut unread = false;
     let (raw_text, format, page_count) = match ext.as_str() {
         "docx" => (extract_docx(path)?, "docx".into(), None),
         "xlsx" => (extract_xlsx(path)?, "xlsx".into(), None),
@@ -119,7 +121,8 @@ pub fn extract_document(path: &Path) -> Result<ExtractedDocument, String> {
         }
         "odt" | "odp" | "ods" => (extract_odt(path)?, ext.clone(), None),
         "pdf" => {
-            let (text, pages) = extract_pdf_text(path, MAX_EXTRACTED_CHARS)?;
+            let (text, pages, incomplete) = extract_pdf_text(path, MAX_EXTRACTED_CHARS)?;
+            unread = incomplete;
             (text, "pdf".into(), Some(pages))
         }
         "rtf" => {
@@ -160,6 +163,7 @@ pub fn extract_document(path: &Path) -> Result<ExtractedDocument, String> {
     };
 
     let (text, truncated) = truncate_chars(&raw_text, MAX_EXTRACTED_CHARS);
+    let truncated = truncated || unread;
     Ok(ExtractedDocument {
         text,
         mime_type: mime,

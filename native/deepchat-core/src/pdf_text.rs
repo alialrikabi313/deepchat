@@ -23,9 +23,18 @@ const MAX_SAVED_STATES: usize = 256;
 type Matrix = [f64; 6];
 const IDENTITY: Matrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-/// Extracts the text and the number of pages. A scanned PDF has no text and returns an empty
-/// string, so that callers can turn to OCR. `max_chars` stops the reading early.
-pub fn extract_pdf_text(path: &Path, max_chars: usize) -> Result<(String, usize), String> {
+/// Extracts the text, the number of pages and whether some content was left unread (the byte
+/// budget ran out or a page could not be read within it). A scanned PDF has no text and returns
+/// an empty string, so that callers can turn to OCR. `max_chars` stops the reading early.
+pub fn extract_pdf_text(path: &Path, max_chars: usize) -> Result<(String, usize, bool), String> {
+    extract_with_budget(path, max_chars, MAX_TOTAL_BYTES)
+}
+
+fn extract_with_budget(
+    path: &Path,
+    max_chars: usize,
+    budget: usize,
+) -> Result<(String, usize, bool), String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read pdf failed: {e}"))?;
     let doc = load(&bytes)?;
     if doc.is_encrypted() {
@@ -35,7 +44,8 @@ pub fn extract_pdf_text(path: &Path, max_chars: usize) -> Result<(String, usize)
     let mut reader = PdfTextReader {
         doc: &doc,
         fonts: HashMap::new(),
-        budget: MAX_TOTAL_BYTES,
+        budget,
+        incomplete: false,
         max_chars,
         out: String::new(),
         pen: None,
@@ -43,13 +53,15 @@ pub fn extract_pdf_text(path: &Path, max_chars: usize) -> Result<(String, usize)
     };
     let pages = doc.get_pages();
     for &page in pages.values() {
+        // Stopping at `max_chars` is no loss: the caller sees the text pass its limit.
         if reader.is_done() {
             break;
         }
         reader.read_page(page);
     }
+    let incomplete = reader.incomplete || reader.budget == 0;
     let lines: Vec<&str> = reader.out.lines().map(str::trim_end).collect();
-    Ok((lines.join("\n").trim().to_string(), pages.len()))
+    Ok((lines.join("\n").trim().to_string(), pages.len(), incomplete))
 }
 
 thread_local! {
@@ -95,14 +107,18 @@ fn find_code<T>(ranges: &CodeRanges<T>, code: u32) -> Option<(u32, &T)> {
     (code <= *last).then_some((code - first, value))
 }
 
+/// `/ToUnicode` entries by (bytes in the code, first code) -> (last code, UTF-16 text).
+type ToUnicode = BTreeMap<(usize, u32), (u32, Vec<u16>)>;
+
 #[derive(Default)]
 struct PdfFont {
     /// First and last code of each code space. A code is as long as the bytes here.
     code_spaces: Vec<(Vec<u8>, Vec<u8>)>,
     /// The codes are UTF-16 themselves, as in `UniGB-UTF16-H`.
     utf16_codes: bool,
-    /// UTF-16 text by `/ToUnicode`. The last unit counts up inside a range.
-    to_unicode: CodeRanges<Vec<u16>>,
+    /// UTF-16 text by `/ToUnicode`, keyed by the byte length of the code and its value, as `<41>`
+    /// and `<0041>` are different codes. The last unit counts up inside a range.
+    to_unicode: ToUnicode,
     /// Text by `/Encoding`, for the codes that `/ToUnicode` leaves out.
     encoding: Vec<String>,
     widths: CodeRanges<f64>,
@@ -136,8 +152,14 @@ impl PdfFont {
         find_code(&self.widths, code).map_or(self.default_width, |(_, &width)| Some(width))
     }
 
-    fn text(&self, code: u32) -> String {
-        let text = if let Some((offset, units)) = find_code(&self.to_unicode, code) {
+    fn text(&self, len: usize, code: u32) -> String {
+        let mapped = self
+            .to_unicode
+            .range(..=(len, code))
+            .next_back()
+            .filter(|((bytes, _), (last, _))| *bytes == len && code <= *last);
+        let text = if let Some(((_, first), (_, units))) = mapped {
+            let offset = code - first;
             let mut units = units.clone();
             if let Some(last) = units.last_mut() {
                 *last = last.wrapping_add(offset as u16);
@@ -178,6 +200,8 @@ struct PdfTextReader<'a> {
     doc: &'a Document,
     fonts: HashMap<*const Dictionary, Rc<PdfFont>>,
     budget: usize,
+    /// A page could not be read within the limits, so its text is missing.
+    incomplete: bool,
     max_chars: usize,
     out: String,
     pen: Option<Pen>,
@@ -202,9 +226,12 @@ impl<'a> PdfTextReader<'a> {
             );
         }
         let limit = self.budget.min(MAX_STREAM_BYTES);
-        if let Ok(content) = self.doc.get_page_content_with_limit(page, limit) {
-            self.spend(content.len());
-            self.read_content(&content, &resources, IDENTITY, 0);
+        match self.doc.get_page_content_with_limit(page, limit) {
+            Ok(content) => {
+                self.spend(content.len());
+                self.read_content(&content, &resources, IDENTITY, 0);
+            }
+            Err(_) => self.incomplete = true,
         }
         for annotation in self.doc.get_page_annotations(page).unwrap_or_default() {
             self.read_annotation(annotation);
@@ -499,7 +526,7 @@ impl<'a> PdfTextReader<'a> {
             let code = bytes
                 .iter()
                 .fold(0, |code, &byte| code << 8 | u32::from(byte));
-            shown.push_str(&font.text(code));
+            shown.push_str(&font.text(bytes.len(), code));
             advance += font.width(code).unwrap_or(0.5) * state.size + state.char_space;
             if bytes == b" " {
                 advance += state.word_space;
@@ -606,11 +633,16 @@ fn read_code_spaces(map: &[u8]) -> Vec<(Vec<u8>, Vec<u8>)> {
 }
 
 /// Reads the `bfchar` and `bfrange` sections of a `/ToUnicode` map.
-fn read_to_unicode(map: &[u8], text: &mut CodeRanges<Vec<u16>>) {
+fn read_to_unicode(map: &[u8], text: &mut ToUnicode) {
     static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"<([0-9A-Fa-f\s]*)>|\[|\]|(?:begin|end)bf(?:char|range)").unwrap()
     });
-    let code = |hex: &str| u32::from_str_radix(hex, 16).unwrap_or(u32::MAX);
+    let code = |hex: &str| {
+        (
+            hex.len().div_ceil(2),
+            u32::from_str_radix(hex, 16).unwrap_or(u32::MAX),
+        )
+    };
     let units = |hex: &str| -> Vec<u16> {
         let digits = hex.as_bytes().chunks(4);
         digits
@@ -639,11 +671,16 @@ fn read_to_unicode(map: &[u8], text: &mut CodeRanges<Vec<u16>>) {
         let hex: String = hex.as_str().split_whitespace().collect();
         if codes.len() < codes_per_entry {
             codes.push(code(&hex));
-        } else if in_list && codes[0] <= codes[1] {
-            text.insert(codes[0], (codes[0], units(&hex)));
-            codes[0] = codes[0].saturating_add(1);
-        } else if let (Some(&first), Some(&last), false) = (codes.first(), codes.last(), in_list) {
-            text.insert(first, (last, units(&hex)));
+        } else if in_list {
+            // A destination array is only valid after both ends of a `bfrange` entry.
+            if let [first, last] = codes[..]
+                && first <= last
+            {
+                text.insert(first, (first.1, units(&hex)));
+                codes[0].1 = first.1.saturating_add(1);
+            }
+        } else if let (Some(&(len, first)), Some(&(_, last))) = (codes.first(), codes.last()) {
+            text.insert((len, first), (last, units(&hex)));
             codes.clear();
         }
     }
@@ -669,7 +706,17 @@ mod tests {
     use super::*;
 
     /// Writes a PDF with one page for each pair of content and page entries, and reads it.
-    fn read(mut doc: Document, pages: Vec<(&str, Dictionary)>) -> (String, usize) {
+    fn read(doc: Document, pages: Vec<(&str, Dictionary)>) -> (String, usize) {
+        let (text, pages, incomplete) = read_with_budget(doc, pages, MAX_TOTAL_BYTES);
+        assert!(!incomplete);
+        (text, pages)
+    }
+
+    fn read_with_budget(
+        mut doc: Document,
+        pages: Vec<(&str, Dictionary)>,
+        budget: usize,
+    ) -> (String, usize, bool) {
         let pages_id = doc.new_object_id();
         // The content streams are written last page first, to tell file order from page order.
         let mut kids: Vec<Object> = Vec::new();
@@ -692,7 +739,7 @@ mod tests {
 
         let file = tempfile::NamedTempFile::new().unwrap();
         doc.save(file.path()).unwrap();
-        extract_pdf_text(file.path(), 1000).unwrap()
+        extract_with_budget(file.path(), 1000, budget).unwrap()
     }
 
     /// A composite font whose codes 1, 2, 3... stand for the characters of `text`.
@@ -767,6 +814,47 @@ mod tests {
             text,
             "Panthers wonDeep Chat\nNext line\nThird line same line\nInside a form\nValue of a field"
         );
+    }
+
+    /// A font with one-byte codes `<20>-<7E>` and two-byte codes `<0000>-<00FF>`, where the same
+    /// number is a different character by its length: `<41>` is `A` and `<0041>` is `中`.
+    #[test]
+    fn codes_of_different_length_keep_their_own_characters() {
+        let mut doc = Document::new();
+        let spaces = "1 begincodespacerange\n<20> <7E>\n<0000> <00FF>\nendcodespacerange";
+        let encoding = doc.add_object(Stream::new(dictionary! {}, spaces.as_bytes().to_vec()));
+        let map = "2 beginbfchar\n<41> <0041>\n<0041> <4E2D>\nendbfchar\n\
+            1 beginbfrange\n<42> <43> <0062>\n<0042> <0043> <4E2E>\nendbfrange";
+        let map = doc.add_object(Stream::new(dictionary! {}, map.as_bytes().to_vec()));
+        let font = doc.add_object(dictionary! {
+            "Type" => "Font", "Subtype" => "Type0", "Encoding" => encoding, "ToUnicode" => map,
+            "DescendantFonts" => vec![dictionary! { "Subtype" => "CIDFontType2", "DW" => 500 }.into()],
+        });
+        let page =
+            dictionary! { "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } } };
+        let content = "BT /F1 10 Tf 50 700 Td <410041> Tj <42420042> Tj ET";
+        let (text, _) = read(doc, vec![(content, page)]);
+        assert_eq!(text, "A中bb丮");
+    }
+
+    /// The byte budget runs out on page 2 of 2: the text of page 1 is kept but the caller is told
+    /// that the rest is missing.
+    #[test]
+    fn a_page_left_unread_by_the_budget_is_reported() {
+        let font =
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
+        let page =
+            dictionary! { "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } } };
+        let long = format!("BT /F1 10 Tf 50 700 Td (Second) Tj ET {}", " ".repeat(200));
+        let pages = vec![
+            ("BT /F1 10 Tf 50 700 Td (First) Tj ET", page.clone()),
+            (long.as_str(), page.clone()),
+        ];
+        let (text, count, incomplete) = read_with_budget(Document::new(), pages.clone(), 300);
+        assert_eq!((text.as_str(), count, incomplete), ("First", 2, true));
+
+        let (text, _, incomplete) = read_with_budget(Document::new(), pages, MAX_TOTAL_BYTES);
+        assert_eq!((text.as_str(), incomplete), ("First\nSecond", false));
     }
 
     #[test]
