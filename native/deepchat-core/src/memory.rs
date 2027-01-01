@@ -576,7 +576,9 @@ impl MemoryService {
             {
                 fts_only.extend(rows.flatten());
             }
-            let mut ids = merge_ranked_ids(&cjk_ids, &fts_only);
+            // FTS goes first: at an equal fused score (both lists' first hits) the word-boundary
+            // match of the Latin term must not lose to a pair-only hit, which has no word boundary.
+            let mut ids = merge_ranked_ids(&fts_only, &cjk_ids);
             if ids.is_empty() {
                 let pat = format!("%{}%", escape_like_pattern(trimmed));
                 if let Ok(mut stmt) = conn.prepare(
@@ -5396,6 +5398,24 @@ mod tests {
                     ('maps', 'a', 'agent', NULL, 'Google Maps', 0.7, 'active', 3),
                     ('go', 'a', 'agent', NULL, 'Go 1.24', 0.5, 'active', 4)";
         assert_eq!(search_memories(rows, "Go 版本", 1, None).await, ["go"]);
+    }
+
+    // Review of #2940: FTS found only `Go 1.24`, the pair search only the Python row; both first
+    // hits score 1/61 and the pair list used to win the tie.
+    #[tokio::test]
+    async fn exact_latin_match_wins_tie_against_chinese_pair_only_match() {
+        let rows = "('py', 'a', 'agent', NULL, 'Python版本是3.12', 0.5, 'active', 1),
+                    ('go', 'a', 'agent', NULL, 'Go 1.24', 0.5, 'active', 2)";
+        assert_eq!(search_memories(rows, "Go 版本", 1, None).await, ["go"]);
+    }
+
+    // Control: the tie-break must not override a higher fused score; a memory found by both the
+    // Latin word and the pairs outranks the Latin-only one.
+    #[tokio::test]
+    async fn memory_found_by_both_lists_outranks_latin_only_match() {
+        let rows = "('go', 'a', 'agent', NULL, 'Go 1.24', 0.5, 'active', 1),
+                    ('both', 'a', 'agent', NULL, 'Go 版本是1.24', 0.5, 'active', 2)";
+        assert_eq!(search_memories(rows, "Go 版本", 1, None).await, ["both"]);
     }
 
     // Review of #2940: three other-project rows with the same pairs filled the candidate list and
