@@ -59,9 +59,14 @@ fn extract_with_budget(
         }
         reader.read_page(page);
     }
-    let incomplete = reader.incomplete || reader.budget == 0;
+    // Read before the trim: the cap counts raw bytes, and trailing spaces stop the reading
+    // without leaving text past the limit.
+    let capped = reader.out.len() > 4 * max_chars;
     let lines: Vec<&str> = reader.out.lines().map(str::trim_end).collect();
-    Ok((lines.join("\n").trim().to_string(), pages.len(), incomplete))
+    let text = lines.join("\n").trim().to_string();
+    let incomplete =
+        reader.incomplete || reader.budget == 0 || (capped && text.chars().count() <= max_chars);
+    Ok((text, pages.len(), incomplete))
 }
 
 thread_local! {
@@ -417,6 +422,9 @@ impl<'a> PdfTextReader<'a> {
         if let Some(content) = self.stream_bytes(form) {
             let resources = own.map_or_else(|_| resources.to_vec(), |own| vec![own]);
             self.read_content(&content, &resources, multiply(matrix, ctm), depth);
+        } else {
+            // A form over its limit or unreadable leaves its text out.
+            self.incomplete = true;
         }
     }
 
@@ -855,6 +863,48 @@ mod tests {
 
         let (text, _, incomplete) = read_with_budget(Document::new(), pages, MAX_TOTAL_BYTES);
         assert_eq!((text.as_str(), incomplete), ("First\nSecond", false));
+    }
+
+    /// 4,000 trailing spaces inside the first `Tj` pass the byte cap on page 1; they are trimmed
+    /// from the text, so the early stop must be recorded before the trim.
+    #[test]
+    fn an_early_stop_on_whitespace_is_reported() {
+        let font =
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
+        let page =
+            dictionary! { "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } } };
+        let first = format!("BT /F1 10 Tf 50 700 Td (First{}) Tj ET", " ".repeat(4000));
+        let pages = vec![
+            (first.as_str(), page.clone()),
+            ("BT /F1 10 Tf 50 700 Td (Second) Tj ET", page),
+        ];
+        let (text, count, incomplete) = read_with_budget(Document::new(), pages, MAX_TOTAL_BYTES);
+        assert_eq!((text.as_str(), count, incomplete), ("First", 2, true));
+    }
+
+    /// A form stream that decompresses past the bytes still allowed is skipped while the total
+    /// budget has room, so its text is missing and the caller must be told.
+    #[test]
+    fn a_form_stream_over_its_limit_is_reported() {
+        let mut doc = Document::new();
+        let font =
+            dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" };
+        let body = format!("BT /F1 10 Tf 50 700 Td (Hidden) Tj ET {}", " ".repeat(4000));
+        let mut form = Stream::new(
+            dictionary! {
+                "Type" => "XObject", "Subtype" => "Form", "BBox" => vec![0.into(), 0.into(), 600.into(), 800.into()],
+                "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            },
+            body.into_bytes(),
+        );
+        form.compress().unwrap();
+        let form = doc.add_object(form);
+        let page = dictionary! {
+            "Resources" => dictionary! { "XObject" => dictionary! { "Fm1" => form } },
+        };
+        let pages = vec![("/Fm1 Do", page)];
+        let (text, _, incomplete) = read_with_budget(doc, pages, 1000);
+        assert_eq!((text.as_str(), incomplete), ("", true));
     }
 
     #[test]
