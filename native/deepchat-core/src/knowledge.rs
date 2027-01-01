@@ -1001,10 +1001,12 @@ fn is_filtered_symbol(ch: char) -> bool {
 }
 
 /// Flushes one window of a character-level split. A final window made only of filterable symbols
-/// (the `#` of `C#`, the `\` of `C:\foo\`) belongs to the word before it, so characters of the
-/// previous window move into it while the size allows and the previous window keeps a meaningful
-/// character. Windows that stay symbol-only are filtered as before. Rebalancing needs zero overlap,
-/// where windows are contiguous. `prev` is the previous window's range and whether it was kept.
+/// (the `#` of `C#`, the `\` of `C:\foo\`) belongs to the word before it when nothing but
+/// non-whitespace separates them, so the window is re-cut to start at that word's nearest
+/// meaningful character while the size allows. The previous window then ends `overlap` characters
+/// after the new start, which keeps the overlap contract (`abc`, `c##` for `abc##` at size 4 and
+/// overlap 1). Whitespace is never crossed: a symbol after whitespace stays standalone markup and
+/// is filtered as before. `prev` is the previous window's range and whether it was kept.
 #[allow(clippy::too_many_arguments)]
 fn push_char_window<'a>(
     chunks: &mut Vec<&'a str>,
@@ -1018,36 +1020,51 @@ fn push_char_window<'a>(
     overlap: usize,
 ) -> bool {
     let mut first = first;
-    if overlap == 0
-        && text[first..end].chars().all(is_filtered_symbol)
+    let window = &text[first..end];
+    if window.chars().all(is_filtered_symbol)
+        && window.chars().next().is_some_and(|ch| !ch.is_whitespace())
         && let Some((prev_start, prev_end, true)) = *prev
-        && prev_end == first
+        && prev_end >= first
         && let Ok(mut at) = starts.binary_search(&first)
+        && let Ok(floor) = starts.binary_search(&prev_start)
     {
-        let floor = starts.binary_search(&prev_start).unwrap_or(0);
-        let mut length = text[first..end].chars().count();
-        let mut moved = first;
-        let mut found = false;
-        // Stop at the previous window's first piece so that it is never emptied.
-        while at > floor + 1 {
+        // Trailing whitespace is trimmed from the chunk, so it does not count against the size.
+        let mut length = window.trim_end().chars().count();
+        let mut found = None;
+        while at > floor {
             let piece = &text[starts[at - 1]..starts[at]];
             let piece_length = piece.chars().count();
-            if length + piece_length > chunk_size {
+            if piece.chars().any(char::is_whitespace) || length + piece_length > chunk_size {
                 break;
             }
             length += piece_length;
             at -= 1;
-            moved = starts[at];
             if !piece.chars().all(is_filtered_symbol) {
-                found = true;
+                found = Some(at);
                 break;
             }
         }
-        let rest = text[prev_start..moved].trim();
-        if found && !rest.is_empty() && !rest.chars().all(is_filtered_symbol) {
-            chunks.pop();
-            chunks.push(rest);
-            first = moved;
+        if let Some(at) = found {
+            let moved = starts[at];
+            // The previous window keeps at most `overlap` characters past the new start.
+            let keep = starts[at + 1..]
+                .iter()
+                .copied()
+                .chain([text.len()])
+                .nth(overlap.saturating_sub(1))
+                .filter(|_| overlap > 0)
+                .unwrap_or(moved)
+                .min(prev_end);
+            let rest = text[prev_start..keep].trim();
+            if rest.is_empty() {
+                // Only whitespace precedes the new start: the re-cut window replaces the previous one.
+                chunks.pop();
+                first = moved;
+            } else if !rest.is_empty() && !rest.chars().all(is_filtered_symbol) {
+                chunks.pop();
+                chunks.push(rest);
+                first = moved;
+            }
         }
     }
     let before = chunks.len();
@@ -1288,6 +1305,93 @@ mod tests {
                         .unwrap_or(0);
                     if trailing_only && run < size {
                         assert_eq!(kept, source, "{text:?} size {size}: {chunks:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Review of #2937 (round 4): `rust\t` and `abc\t#` were cut across the tab and a standalone
+    // `#` after whitespace was retained; dev returns `["rust"]` and `["abc"]`.
+    #[test]
+    fn whitespace_is_never_crossed_when_attaching_trailing_symbols() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let split =
+            |text, size, overlap| split_text_chunks(text, size, overlap, &separators).unwrap();
+
+        assert_eq!(split("rust\t", 4, 0), ["rust"]);
+        assert_eq!(split("abc\t#", 4, 0), ["abc"]);
+        // A word longer than the size still takes its trailing symbol along.
+        assert_eq!(split("abcd#", 4, 0), ["abc", "d#"]);
+    }
+
+    // Review of #2937 (round 4): with overlap, `x abc##` lost the final `#`; dev retains both.
+    #[test]
+    fn final_hash_survives_with_overlap() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let chunks = split_text_chunks("x abc##", 4, 1, &separators).unwrap();
+        assert_eq!(chunks, ["x", "abc", "c##"]);
+    }
+
+    // The pre-PR splitter (fixed character windows, see `upstream/dev`): every non-whitespace
+    // character it retained must still be in a chunk of the separator-aware splitter. Scope: every
+    // whitespace-separated token is letters followed by symbols (`C#`, `foo\\`) and no symbol run
+    // reaches `size`. Outside it the fixed windows keep a symbol only by packing it next to an
+    // unrelated word, which the separator-aware split cannot reproduce: a standalone `#` or a
+    // symbol led token (`# aa` at size 3, ` ##a` at size 2) is markup, and a symbol between letters
+    // (`aa#a#` at size 2) needs earlier windows re-cut. Those inputs keep their letters only.
+    #[test]
+    fn no_character_retained_by_the_fixed_window_splitter_is_lost() {
+        let separators = DEFAULT_SEPARATORS.map(String::from);
+        let alphabet = ['a', 'b', ' ', '\t', '#', '\\'];
+        for length in 1..=6usize {
+            for code in 0..alphabet.len().pow(length as u32) {
+                let text: String = (0..length)
+                    .map(|i| alphabet[code / alphabet.len().pow(i as u32) % alphabet.len()])
+                    .collect();
+                let trailing_only = text.split_whitespace().all(|token| {
+                    let word = token.trim_end_matches(['#', '\\']);
+                    !word.is_empty() && !word.contains(['#', '\\'])
+                });
+                if !trailing_only {
+                    continue;
+                }
+                let run = text
+                    .split(|c: char| c != '#' && c != '\\')
+                    .map(str::len)
+                    .max()
+                    .unwrap_or(0);
+                let chars: Vec<(usize, char)> = text.char_indices().collect();
+                for size in (run + 1)..=5usize {
+                    for overlap in 0..=1usize.min(size - 1) {
+                        let mut retained = vec![false; text.len()];
+                        let step = size - overlap;
+                        let mut start = 0;
+                        while start < chars.len() {
+                            let end = (start + size).min(chars.len());
+                            let window = &chars[start..end];
+                            if window.iter().any(|&(_, c)| !is_filtered_symbol(c)) {
+                                for &(at, _) in window {
+                                    retained[at] = true;
+                                }
+                            }
+                            if end >= chars.len() {
+                                break;
+                            }
+                            start += step;
+                        }
+                        let chunks = split_text_chunks(&text, size, overlap, &separators).unwrap();
+                        let mut ours = vec![false; text.len()];
+                        for chunk in &chunks {
+                            let at = chunk.as_ptr() as usize - text.as_ptr() as usize;
+                            ours[at..at + chunk.len()].fill(true);
+                        }
+                        for &(at, c) in &chars {
+                            assert!(
+                                c.is_whitespace() || !retained[at] || ours[at],
+                                "{text:?} size {size} overlap {overlap}: lost {c:?} at {at}: {chunks:?}"
+                            );
+                        }
                     }
                 }
             }
